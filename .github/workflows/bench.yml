@@ -13,7 +13,8 @@ env:
 name: bench
 jobs:
   codspeed:
-    runs-on: ubuntu-latest
+    # The CodSpeed v4 simulation runner supports Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
