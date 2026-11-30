@@ -63,7 +63,8 @@ jobs:
 
   test-be:
     name: Test Big-Endian
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 lacks the MIPS cross-compilers.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
