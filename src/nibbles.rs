@@ -224,28 +224,62 @@ impl Extend<u8> for Nibbles {
 impl FromStr for Nibbles {
     type Err = &'static str;
 
+    #[inline]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Check if string starts with "0x"
         let hex_str = s.strip_prefix("0x").ok_or("missing 0x prefix")?;
+        let bytes = hex_str.as_bytes();
+        let len = bytes.len();
 
         // Empty case
-        if hex_str.is_empty() {
+        if len == 0 {
             return Ok(Self::new());
         }
 
         // Check length
-        if hex_str.len() > NIBBLES {
+        if len > NIBBLES {
             return Err("hex string too long");
         }
 
-        // Check that all characters are valid hex characters. We do this once ahead of time so we
-        // can pass an iter into [`Self::from_iter_unchecked`], saving a Vec alloc.
-        for ch in hex_str.chars() {
-            let _ = ch.to_digit(16).ok_or("invalid hex character")?;
+        const H80: u64 = 0x8080_8080_8080_8080;
+        let (chunks, rem) = bytes.as_chunks::<16>();
+        let (limbs, valid) = match chunks {
+            [] => {
+                let (l3, ok) = parse_hex_rem(rem);
+                ([0, 0, 0, l3], ok)
+            }
+            [c0] => {
+                let (l3, v0) = parse_hex16_raw(c0);
+                let (l2, vr) = if rem.is_empty() { (0, H80) } else { parse_hex_rem(rem) };
+                ([0, 0, l2, l3], v0 & vr)
+            }
+            [c0, c1] => {
+                let (l3, v0) = parse_hex16_raw(c0);
+                let (l2, v1) = parse_hex16_raw(c1);
+                let (l1, vr) = if rem.is_empty() { (0, H80) } else { parse_hex_rem(rem) };
+                ([0, l1, l2, l3], v0 & v1 & vr)
+            }
+            [c0, c1, c2] => {
+                let (l3, v0) = parse_hex16_raw(c0);
+                let (l2, v1) = parse_hex16_raw(c1);
+                let (l1, v2) = parse_hex16_raw(c2);
+                let (l0, vr) = if rem.is_empty() { (0, H80) } else { parse_hex_rem(rem) };
+                ([l0, l1, l2, l3], v0 & v1 & v2 & vr)
+            }
+            [c0, c1, c2, c3] => {
+                let (l3, v0) = parse_hex16_raw(c0);
+                let (l2, v1) = parse_hex16_raw(c1);
+                let (l1, v2) = parse_hex16_raw(c2);
+                let (l0, v3) = parse_hex16_raw(c3);
+                ([l0, l1, l2, l3], v0 & v1 & v2 & v3)
+            }
+            _ => unreachable!(),
+        };
+        if unlikely(valid != H80) {
+            return Err("invalid hex character");
         }
 
-        let iter = hex_str.chars().map(|ch| ch.to_digit(16).expect("already validated") as u8);
-        Ok(Self::from_iter_unchecked(iter))
+        Ok(Self { len, nibbles: U256::from_limbs(limbs) })
     }
 }
 
@@ -373,8 +407,46 @@ impl Nibbles {
     #[track_caller]
     pub fn from_nibbles<T: AsRef<[u8]>>(nibbles: T) -> Self {
         let nibbles = nibbles.as_ref();
-        check_nibbles(nibbles);
-        Self::from_nibbles_unchecked(nibbles)
+        let len = nibbles.len();
+        assert!(len <= NIBBLES);
+
+        let (chunks, rem) = nibbles.as_chunks::<16>();
+        let (limbs, invalid) = match chunks {
+            [] => {
+                let (l3, inv) = pack_nibbles_rem(rem);
+                ([0, 0, 0, l3], inv)
+            }
+            [c0] => {
+                let (l3, i0) = pack16_checked(c0);
+                let (l2, ir) = if rem.is_empty() { (0, 0) } else { pack_nibbles_rem(rem) };
+                ([0, 0, l2, l3], i0 | ir)
+            }
+            [c0, c1] => {
+                let (l3, i0) = pack16_checked(c0);
+                let (l2, i1) = pack16_checked(c1);
+                let (l1, ir) = if rem.is_empty() { (0, 0) } else { pack_nibbles_rem(rem) };
+                ([0, l1, l2, l3], i0 | i1 | ir)
+            }
+            [c0, c1, c2] => {
+                let (l3, i0) = pack16_checked(c0);
+                let (l2, i1) = pack16_checked(c1);
+                let (l1, i2) = pack16_checked(c2);
+                let (l0, ir) = if rem.is_empty() { (0, 0) } else { pack_nibbles_rem(rem) };
+                ([l0, l1, l2, l3], i0 | i1 | i2 | ir)
+            }
+            [c0, c1, c2, c3] => {
+                let (l3, i0) = pack16_checked(c0);
+                let (l2, i1) = pack16_checked(c1);
+                let (l1, i2) = pack16_checked(c2);
+                let (l0, i3) = pack16_checked(c3);
+                ([l0, l1, l2, l3], i0 | i1 | i2 | i3)
+            }
+            _ => unreachable!(),
+        };
+        if unlikely(!valid8_swar(invalid)) {
+            panic_invalid_nibbles();
+        }
+        Self { len, nibbles: U256::from_limbs(limbs) }
     }
 
     /// Creates a new [`Nibbles`] instance from the given nibbles.
@@ -415,18 +487,28 @@ impl Nibbles {
         let nibbles = nibbles.as_ref();
         let len = nibbles.len();
         assert!(len <= NIBBLES);
+
         let (chunks, rem) = nibbles.as_chunks::<16>();
-        let mut limbs = [0u64; 4];
-        for (i, chunk) in chunks.iter().enumerate() {
-            limbs[3 - i] = pack16(chunk);
-        }
-        if !rem.is_empty() {
-            let mut acc = 0u64;
-            for &n in rem {
-                acc = (acc << 4) | (n & 0x0f) as u64;
+        let limbs = match chunks {
+            [] => [0, 0, 0, pack_nibbles_unchecked_rem(rem)],
+            [c0] => {
+                [0, 0, if rem.is_empty() { 0 } else { pack_nibbles_unchecked_rem(rem) }, pack16(c0)]
             }
-            limbs[3 - chunks.len()] = acc << ((16 - rem.len()) * 4);
-        }
+            [c0, c1] => [
+                0,
+                if rem.is_empty() { 0 } else { pack_nibbles_unchecked_rem(rem) },
+                pack16(c1),
+                pack16(c0),
+            ],
+            [c0, c1, c2] => [
+                if rem.is_empty() { 0 } else { pack_nibbles_unchecked_rem(rem) },
+                pack16(c2),
+                pack16(c1),
+                pack16(c0),
+            ],
+            [c0, c1, c2, c3] => [pack16(c3), pack16(c2), pack16(c1), pack16(c0)],
+            _ => unreachable!(),
+        };
         Self { len, nibbles: U256::from_limbs(limbs) }
     }
 
@@ -613,7 +695,34 @@ impl Nibbles {
     /// assert_eq!(nibbles.to_vec(), vec![0x0A, 0x0B, 0x0C, 0x0D]);
     /// ```
     pub fn to_vec(&self) -> Vec<u8> {
-        self.iter().collect()
+        let len = self.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let limbs = self.nibbles.as_limbs();
+        if len == 1 {
+            return vec![(limbs[3] >> 60) as u8];
+        }
+        if len <= 8 {
+            return unpack8_swar((limbs[3] >> 32) as u32)[..len].to_vec();
+        }
+        let mut buf = [0u8; NIBBLES];
+        let full_limbs = len / 16;
+        for i in 0..full_limbs {
+            let limb = limbs[3 - i];
+            buf[i * 16..i * 16 + 8].copy_from_slice(&unpack8_swar((limb >> 32) as u32));
+            buf[i * 16 + 8..i * 16 + 16].copy_from_slice(&unpack8_swar(limb as u32));
+        }
+        let rem = len % 16;
+        if rem != 0 {
+            let limb = limbs[3 - full_limbs];
+            let base = full_limbs * 16;
+            buf[base..base + 8].copy_from_slice(&unpack8_swar((limb >> 32) as u32));
+            if rem > 8 {
+                buf[base + 8..base + 16].copy_from_slice(&unpack8_swar(limb as u32));
+            }
+        }
+        buf[..len].to_vec()
     }
 
     /// Returns an iterator over the nibbles.
@@ -1232,33 +1341,210 @@ unsafe fn smallvec_with_len<const N: usize>(len: usize) -> SmallVec<[u8; N]> {
     }
 }
 
-#[inline]
-#[track_caller]
-fn check_nibbles(nibbles: &[u8]) {
-    if !valid_nibbles(nibbles) {
-        panic_invalid_nibbles();
-    }
+/// Returns `true` if every byte lane in `w` is a valid nibble (`<= 0x0f`).
+#[inline(always)]
+const fn valid8_swar(w: u64) -> bool {
+    (w & 0xf0f0_f0f0_f0f0_f0f0) == 0
 }
 
+#[cfg(test)]
 fn valid_nibbles(nibbles: &[u8]) -> bool {
-    nibbles.iter().fold(0, |acc, &nibble| acc | nibble) <= 0xf
+    let (chunks, rem) = nibbles.as_chunks::<8>();
+    let mut acc = 0u64;
+    for chunk in chunks {
+        acc |= u64::from_ne_bytes(*chunk);
+    }
+    for &b in rem {
+        acc |= b as u64;
+    }
+    valid8_swar(acc)
+}
+
+/// Packs 8 validated nibbles (high nibble guaranteed zero), one per byte in little-endian lane
+/// order, into 4 bytes in the same order.
+#[inline(always)]
+const fn pack8_le_valid(x: u64) -> u64 {
+    let x = ((x << 4) | (x >> 8)) & 0x00ff_00ff_00ff_00ff;
+    let x = (x | (x >> 8)) & 0x0000_ffff_0000_ffff;
+    (x | (x >> 16)) & 0xffff_ffff
+}
+
+/// Packs 8 nibbles, one per byte in little-endian lane order, masking off high nibbles.
+#[inline(always)]
+const fn pack8_le_swar(x: u64) -> u64 {
+    pack8_le_valid(x & 0x0f0f_0f0f_0f0f_0f0f)
+}
+
+/// Packs 8 validated nibbles (high nibble guaranteed zero), one per byte in big-endian lane order,
+/// into a big-endian `u32`.
+#[inline(always)]
+const fn pack8_be_valid(x: u64) -> u32 {
+    let x = (x | (x >> 4)) & 0x00ff_00ff_00ff_00ff;
+    let x = (x | (x >> 8)) & 0x0000_ffff_0000_ffff;
+    (x | (x >> 16)) as u32
+}
+
+/// Packs 8 nibbles, one per byte in big-endian lane order, masking off high nibbles.
+#[inline(always)]
+const fn pack8_be_swar(x: u64) -> u32 {
+    pack8_be_valid(x & 0x0f0f_0f0f_0f0f_0f0f)
+}
+
+/// Packs 16 nibbles into a big-endian limb and returns the OR of both 8-byte words for
+/// `valid8_swar` validation.
+#[inline(always)]
+fn pack16_checked(chunk: &[u8; 16]) -> (u64, u64) {
+    let (a, b) = chunk.split_at(8);
+    let a = u64::from_le_bytes(a.try_into().unwrap());
+    let b = u64::from_le_bytes(b.try_into().unwrap());
+    ((pack8_le_valid(a) | (pack8_le_valid(b) << 32)).swap_bytes(), a | b)
+}
+
+/// Packs 0..16 nibbles into the high nibbles of a big-endian `u64` limb and returns the OR
+/// accumulator of all loaded bytes for `valid8_swar` validation.
+#[inline(always)]
+fn pack_nibbles_rem(rem: &[u8]) -> (u64, u64) {
+    let mut limb = 0u64;
+    let mut invalid = 0u64;
+    let mut shift = 64usize;
+    let tail = if let Some((head, tail)) = rem.split_first_chunk::<8>() {
+        let a = u64::from_be_bytes(*head);
+        invalid |= a;
+        limb = (pack8_be_valid(a) as u64) << 32;
+        shift = 32;
+        tail
+    } else {
+        rem
+    };
+    if !tail.is_empty() {
+        let mut acc = 0u64;
+        for &n in tail {
+            invalid |= n as u64;
+            acc = (acc << 4) | n as u64;
+        }
+        limb |= acc << (shift - tail.len() * 4);
+    }
+    (limb, invalid)
+}
+
+/// Packs 0..16 nibbles (masking off high nibbles) into the high nibbles of a big-endian `u64`
+/// limb.
+#[inline(always)]
+fn pack_nibbles_unchecked_rem(rem: &[u8]) -> u64 {
+    let mut limb = 0u64;
+    let mut shift = 64usize;
+    let tail = if let Some((head, tail)) = rem.split_first_chunk::<8>() {
+        let a = u64::from_be_bytes(*head);
+        limb = (pack8_be_swar(a) as u64) << 32;
+        shift = 32;
+        tail
+    } else {
+        rem
+    };
+    if !tail.is_empty() {
+        let mut acc = 0u64;
+        for &n in tail {
+            acc = (acc << 4) | (n & 0x0f) as u64;
+        }
+        limb |= acc << (shift - tail.len() * 4);
+    }
+    limb
 }
 
 /// Packs 16 nibbles, one per byte, into a big-endian limb.
 #[inline(always)]
 fn pack16(chunk: &[u8; 16]) -> u64 {
-    // Packs 8 nibbles, one per byte, into 4 bytes in the same order.
-    #[inline(always)]
-    const fn pack8(x: u64) -> u64 {
-        let x = x & 0x0f0f_0f0f_0f0f_0f0f;
-        let x = ((x << 4) | (x >> 8)) & 0x00ff_00ff_00ff_00ff;
-        let x = (x | (x >> 8)) & 0x0000_ffff_0000_ffff;
-        (x | (x >> 16)) & 0xffff_ffff
-    }
     let (a, b) = chunk.split_at(8);
     let a = u64::from_le_bytes(a.try_into().unwrap());
     let b = u64::from_le_bytes(b.try_into().unwrap());
-    (pack8(a) | (pack8(b) << 32)).swap_bytes()
+    (pack8_le_swar(a) | (pack8_le_swar(b) << 32)).swap_bytes()
+}
+
+/// Unpacks 8 big-endian nibbles from a `u32` into 8 individual nibble bytes (`0..=0x0f`).
+#[inline(always)]
+const fn unpack8_swar(x: u32) -> [u8; 8] {
+    let x = x as u64;
+    let x = (x | (x << 16)) & 0x0000_ffff_0000_ffff;
+    let x = (x | (x << 8)) & 0x00ff_00ff_00ff_00ff;
+    let x = (x | (x << 4)) & 0x0f0f_0f0f_0f0f_0f0f;
+    x.to_be_bytes()
+}
+
+/// Returns a per-byte validity mask with bit 7 set in each byte lane of `w` that is an ASCII
+/// hexadecimal digit (`0-9`, `a-f`, `A-F`), equal to `0x8080_8080_8080_8080` iff all 8 bytes are
+/// valid.
+///
+/// Each byte lane is masked to 7 bits before additions and has bit 7 set before subtractions so
+/// carries and borrows cannot cross byte boundaries.
+#[inline(always)]
+const fn hex8_valid_mask(w: u64) -> u64 {
+    const H80: u64 = 0x8080_8080_8080_8080;
+    let x = w & 0x7f7f_7f7f_7f7f_7f7f;
+    let is_digit = ((w | H80) - 0x3030_3030_3030_3030) & !(x + 0x4646_4646_4646_4646);
+    let lower = x | 0x2020_2020_2020_2020;
+    let is_alpha = ((lower | H80) - 0x6161_6161_6161_6161) & !(lower + 0x1919_1919_1919_1919);
+    ((is_digit | is_alpha) & !w) & H80
+}
+
+/// Decodes 8 validated ASCII hex bytes into their 4-bit nibble values (`0..=0x0f`).
+#[inline(always)]
+const fn hex8_decode_swar(w: u64) -> u64 {
+    let alpha = w & 0x4040_4040_4040_4040;
+    (w & 0x0f0f_0f0f_0f0f_0f0f) + (alpha >> 3) + (alpha >> 6)
+}
+
+/// Parses 16 ASCII hex bytes into a big-endian `u64` limb and returns the combined
+/// `hex8_valid_mask` for both 8-byte halves.
+#[inline(always)]
+fn parse_hex16_raw(chunk: &[u8; 16]) -> (u64, u64) {
+    let (a, b) = chunk.split_at(8);
+    let a = u64::from_le_bytes(a.try_into().unwrap());
+    let b = u64::from_le_bytes(b.try_into().unwrap());
+    let valid = hex8_valid_mask(a) & hex8_valid_mask(b);
+    let pa = pack8_le_valid(hex8_decode_swar(a));
+    let pb = pack8_le_valid(hex8_decode_swar(b));
+    ((pa | (pb << 32)).swap_bytes(), valid)
+}
+
+/// Parses 1..16 ASCII hex bytes into the high nibbles of a big-endian `u64` limb and returns a
+/// validity mask equal to `0x8080_8080_8080_8080` iff every byte was valid hex.
+#[inline(always)]
+fn parse_hex_rem(rem: &[u8]) -> (u64, u64) {
+    const H80: u64 = 0x8080_8080_8080_8080;
+    let mut limb = 0u64;
+    let mut valid = H80;
+    let mut shift = 64usize;
+    let tail = if let Some((head, tail)) = rem.split_first_chunk::<8>() {
+        let w = u64::from_be_bytes(*head);
+        valid = hex8_valid_mask(w);
+        limb = (pack8_be_valid(hex8_decode_swar(w)) as u64) << 32;
+        shift = 32;
+        tail
+    } else {
+        rem
+    };
+    if !tail.is_empty() {
+        let mut acc = 0u64;
+        for &b in tail {
+            let Some(d) = hex_digit(b) else {
+                return (0, 0);
+            };
+            acc = (acc << 4) | d as u64;
+        }
+        limb |= acc << (shift - tail.len() * 4);
+    }
+    (limb, valid)
+}
+
+/// Decodes a single ASCII hex byte into its 4-bit nibble value.
+#[inline(always)]
+const fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cold]
@@ -2094,6 +2380,201 @@ mod tests {
 
         assert_eq!(iter1.collect::<Vec<_>>(), vec![0x02, 0x03, 0x04]);
         assert_eq!(iter2.collect::<Vec<_>>(), vec![0x02, 0x03, 0x04]);
+    }
+
+    #[test]
+    fn from_nibbles_and_to_vec_all_lengths() {
+        for len in 0..=NIBBLES {
+            let raw: Vec<u8> = (0..len).map(|i| ((len + i * 7) % 16) as u8).collect();
+            let nibbles = Nibbles::from_nibbles(&raw);
+            assert_eq!(nibbles.len(), len);
+            assert_eq!(nibbles.to_vec(), raw, "to_vec mismatch for len {len}");
+            assert_eq!(nibbles.iter().collect::<Vec<_>>(), raw, "iter mismatch for len {len}");
+
+            let noisy: Vec<u8> =
+                raw.iter().enumerate().map(|(i, &n)| (((i * 19 + 1) as u8) << 4) | n).collect();
+            let unchecked = Nibbles::from_nibbles_unchecked(&noisy);
+            assert_eq!(unchecked, nibbles, "from_nibbles_unchecked mismatch for len {len}");
+
+            let zeros = vec![0u8; len];
+            assert_eq!(Nibbles::from_nibbles(&zeros).to_vec(), zeros);
+
+            let maxes = vec![0x0fu8; len];
+            assert_eq!(Nibbles::from_nibbles(&maxes).to_vec(), maxes);
+        }
+    }
+
+    #[test]
+    fn swar_helpers_exhaustive() {
+        // valid8_swar across all 256 byte values in every lane.
+        for lane in 0..8 {
+            for b in 0u8..=255 {
+                let mut bytes = [0x0fu8; 8];
+                bytes[lane] = b;
+                let w = u64::from_ne_bytes(bytes);
+                assert_eq!(valid8_swar(w), b <= 0x0f, "valid8_swar lane={lane} b={b:#x}");
+            }
+        }
+
+        // hex8_valid_mask across all 256 byte values in every lane with diverse neighbor fills.
+        const H80: u64 = 0x8080_8080_8080_8080;
+        for fill in *b"09afAF" {
+            for lane in 0..8 {
+                for b in 0u8..=255 {
+                    let mut bytes = [fill; 8];
+                    bytes[lane] = b;
+                    let w = u64::from_le_bytes(bytes);
+                    let expected = b.is_ascii_hexdigit();
+                    assert_eq!(
+                        hex8_valid_mask(w) == H80,
+                        expected,
+                        "hex8_valid_mask lane={lane} fill={fill:#x} b={b:#x}"
+                    );
+                }
+            }
+        }
+
+        // Check cross-lane non-interference when invalid neighbors exist.
+        for neighbor in [0x00u8, 0x2f, 0x3a, 0x40, 0x47, 0x60, 0x67, 0x7f, 0x80, 0xff] {
+            for lane in 0..8 {
+                let mut bytes = [neighbor; 8];
+                bytes[lane] = b'0';
+                let w = u64::from_le_bytes(bytes);
+                let mask = hex8_valid_mask(w);
+                assert_eq!(
+                    mask,
+                    0x80u64 << (lane * 8),
+                    "cross-lane leak lane={lane} neighbor={neighbor:#x}"
+                );
+            }
+        }
+
+        // hex8_decode_swar across every valid hex character in every lane.
+        let valid_chars = b"0123456789abcdefABCDEF";
+        for lane in 0..8 {
+            for &ch in valid_chars {
+                let mut bytes = [b'0'; 8];
+                bytes[lane] = ch;
+                let decoded = hex8_decode_swar(u64::from_be_bytes(bytes)).to_be_bytes();
+                let expected = (ch as char).to_digit(16).unwrap() as u8;
+                assert_eq!(decoded[lane], expected);
+            }
+        }
+
+        // pack8 / unpack8 roundtrips.
+        for x in [
+            0x0000_0000u32,
+            0xffff_ffff,
+            0x0123_4567,
+            0x89ab_cdef,
+            0xdead_beef,
+            0xf0f0_f0f0,
+            0x0f0f_0f0f,
+            0xa5a5_5a5a,
+        ] {
+            let unpacked = unpack8_swar(x);
+            assert_eq!(pack8_be_swar(u64::from_be_bytes(unpacked)), x);
+            assert_eq!(pack8_le_swar(u64::from_le_bytes(unpacked)).swap_bytes() >> 32, x as u64);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn from_nibbles_rejects_invalid_bytes() {
+        for b in 0x10u8..=0xff {
+            assert!(
+                std::panic::catch_unwind(|| Nibbles::from_nibbles([b])).is_err(),
+                "expected panic for invalid byte {b:#x}"
+            );
+        }
+        for &pos in &[0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 47, 48, 63] {
+            for &b in &[0x10u8, 0x1f, 0x20, 0x7f, 0x80, 0xf0, 0xff] {
+                let mut data = [0u8; 64];
+                data[pos] = b;
+                assert!(
+                    std::panic::catch_unwind(|| Nibbles::from_nibbles(data)).is_err(),
+                    "expected panic at pos={pos} for byte {b:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn from_str_all_lengths_and_edges() {
+        const LOWER: &[u8; 16] = b"0123456789abcdef";
+        const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+        for len in 0..=NIBBLES {
+            let raw: Vec<u8> = (0..len).map(|i| ((len * 3 + i * 5) % 16) as u8).collect();
+            let expected = Nibbles::from_nibbles(&raw);
+
+            for mode in 0..3 {
+                let mut s = alloc::string::String::with_capacity(len + 2);
+                s.push_str("0x");
+                for (i, &n) in raw.iter().enumerate() {
+                    let ch = match mode {
+                        0 => LOWER[n as usize],
+                        1 => UPPER[n as usize],
+                        _ => {
+                            if i % 2 == 0 {
+                                LOWER[n as usize]
+                            } else {
+                                UPPER[n as usize]
+                            }
+                        }
+                    };
+                    s.push(ch as char);
+                }
+                assert_eq!(Nibbles::from_str(&s), Ok(expected), "len={len} mode={mode}");
+            }
+        }
+
+        // Cross-lane borrow/carry and non-ASCII edge cases.
+        for invalid in [
+            "0xG0",
+            "0x0G",
+            "0xG0000000",
+            "0x0000000G",
+            "0x/0000000",
+            "0x:0000000",
+            "0x@0000000",
+            "0x`0000000",
+            "0xg0000000",
+            "0x00000000G0000000",
+            "0x000000000000000G",
+            "0x0000000000000000G000000000000000",
+            "0x000000000000000000000000000000000000000000000000000000000000000G",
+            "0xé",
+            "0x0000000é",
+            "0x000000000000000é",
+            "0x🦀",
+        ] {
+            assert_eq!(
+                Nibbles::from_str(invalid),
+                Err("invalid hex character"),
+                "expected invalid hex for {invalid:?}"
+            );
+        }
+
+        // Multi-byte UTF-8 exceeding 64 bytes reports "hex string too long".
+        let long_utf8 = format!("0x{}", "é".repeat(33));
+        assert_eq!(Nibbles::from_str(&long_utf8), Err("hex string too long"));
+
+        // Every ASCII byte tested across scalar tail, 8-byte SWAR, and 16-byte SWAR chunks.
+        for b in 0u8..=127 {
+            let expected_ok = b.is_ascii_hexdigit();
+            for &len in &[1usize, 8, 16, 64] {
+                let mut buf = vec![b'0'; len + 2];
+                buf[1] = b'x';
+                buf[2 + len - 1] = b;
+                let s = core::str::from_utf8(&buf).unwrap();
+                assert_eq!(
+                    Nibbles::from_str(s).is_ok(),
+                    expected_ok,
+                    "len={len} ascii byte={b:#x}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "arbitrary")]
